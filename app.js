@@ -19,7 +19,7 @@ function makeSupabaseApi() {
   const ok = ({ data, error }) => { if (error) throw error; return data; };
   return {
     async getSession() { return ok(await sb.auth.getSession()).session; },
-    onAuth(cb) { sb.auth.onAuthStateChange((_e, session) => cb(session)); },
+    onAuth(cb) { sb.auth.onAuthStateChange((_e, session) => { setTimeout(() => cb(session), 0); }); },
     async sendCode(email) {
       ok(await sb.auth.signInWithOtp({ email, options: { emailRedirectTo: APP_URL, shouldCreateUser: true } }));
     },
@@ -27,7 +27,10 @@ function makeSupabaseApi() {
     async signOut() { await sb.auth.signOut(); },
     async signInPassword(email, password) { return ok(await sb.auth.signInWithPassword({ email, password })); },
     async setPassword(password) {
-      return ok(await sb.auth.updateUser({ password, data: { has_password: true } })).user;
+      const { error } = await sb.auth.updateUser({ password, data: { has_password: true } });
+      if (error && error.code !== "same_password") throw error;
+      if (error) await sb.auth.updateUser({ data: { has_password: true } });
+      return ok(await sb.auth.getUser()).user;
     },
     async updateMeta(data) { return ok(await sb.auth.updateUser({ data })).user; },
     async isMember() { return ok(await sb.rpc("is_member")); },
@@ -229,7 +232,9 @@ function render() {
   maybeWelcome();
 }
 const meta = () => S.session?.user?.user_metadata || {};
-const needsPassword = () => !meta().has_password || S.resetPassword;
+const pwKey = () => `tl-pw-${S.session?.user?.id}`;
+const pwSetHere = () => { try { return localStorage.getItem(pwKey()) === "1"; } catch { return false; } };
+const needsPassword = () => S.resetPassword || !(meta().has_password || pwSetHere());
 
 function renderNav(view) {
   const unvoted = S.polls.filter((p) => p.status === "open" && !S.votes.some((v) => v.poll_id === p.id && v.user_id === S.me.id)).length;
@@ -292,6 +297,7 @@ function passwordView() {
       <input type="email" name="username" autocomplete="username" value="${esc(S.session.user.email)}" hidden />
       <input name="password" type="password" autocomplete="new-password" placeholder="Password (at least 6 characters)" required minlength="6" />
       <input name="password2" type="password" autocomplete="new-password" placeholder="Type it again" required minlength="6" />
+      <p class="form-error" id="pw-error" role="alert" hidden></p>
       <button class="btn primary">Save password</button>
     </form>
   </div>`;
@@ -744,6 +750,12 @@ function confirmModal(text, action, id) {
     <button class="btn" data-action="close">Cancel</button></div></div>`);
 }
 
+function friendlyAuthError(e) {
+  const m = e?.message || String(e);
+  if (/reauth/i.test(m)) return "For security, Supabase wants you to sign in again first. Sign out, use “First time here, or forgot your password?”, then set it.";
+  if (/weak|characters|should contain/i.test(m)) return `That password isn't allowed: ${m}`;
+  return `Couldn't save your password: ${m}`;
+}
 const formData = (form) => Object.fromEntries(new FormData(form).entries());
 const nullIfEmpty = (o) => { for (const k in o) if (o[k] === "") o[k] = null; return o; };
 
@@ -920,13 +932,23 @@ document.addEventListener("submit", (e) => {
       S.loginEmail = d.email.trim().toLowerCase();
       await api.signInPassword(S.loginEmail, d.password);
     }).finally(done); break;
-    case "set-password": run(async () => {
-      if (d.password !== d.password2) throw new Error("Those passwords don't match");
-      const user = await api.setPassword(d.password);
-      if (user) S.session.user = user;
-      S.resetPassword = false;
-      render();
-    }, "Password saved").finally(done); break;
+    case "set-password": (async () => {
+      const err = $("#pw-error");
+      err.hidden = true;
+      try {
+        if (d.password !== d.password2) throw new Error("Those passwords don't match — try again.");
+        const user = await api.setPassword(d.password);
+        if (user) S.session.user = user;
+        try { localStorage.setItem(pwKey(), "1"); } catch {}
+        S.resetPassword = false;
+        render();
+        toast("Password saved");
+      } catch (e) {
+        console.error(e);
+        err.textContent = friendlyAuthError(e);
+        err.hidden = false;
+      }
+    })().finally(done); break;
     case "setup": case "profile": run(async () => {
       S.me = await api.saveProfile({
         id: S.session.user.id, email: S.session.user.email,
